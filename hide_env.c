@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * hide_env.c - APatch KPM for intercepting GPU probe reads
- * Hooks sys_read to inject fake data in memory for specific UID.
  */
 
 #include <compiler.h>
@@ -13,8 +12,6 @@
 #include <hook.h>
 #include <linux/uaccess.h>
 #include <linux/sched.h>
-#include <linux/dcache.h>
-#include <linux/fs.h>
 
 KPM_NAME("kpm-gpu-interceptor");
 KPM_VERSION("1.0.0");
@@ -25,57 +22,83 @@ KPM_DESCRIPTION("Intercept GPU probe reads and return fake data in memory");
 static int target_uid = -1;
 static int intercept_enabled = 1;
 
-/* 使用 void* 声明，避免 struct file 不完整导致编译失败 */
-extern void *fget_raw(unsigned int fd);
-extern void fput(void *file);
-
-/* 手动定义 path 结构，绕过 struct file 的不完整定义 */
-struct kp_path {
-    void *mnt;
-    void *dentry;
+/* 存储探针打开的文件描述符和类型 */
+#define MAX_TARGET_FDS 32
+struct fd_record {
+    int fd;
+    int type; // 1: busy, 2: clk, 3: load
 };
+static struct fd_record target_fds[MAX_TARGET_FDS];
 
-/* dentry 结构只用到 d_name.name，手动偏移取出 */
-static inline const char *get_filename_from_dentry(void *dentry) {
-    if (!dentry) return NULL;
-    /* dentry->d_name.name 在 ARM64 上的偏移通常为 0x20 (仅供参考，实际需根据内核版本) */
-    /* 这里我们利用 dcache.h 中已有的 struct qstr 定义来安全访问 */
-    struct qstr *qstr = (struct qstr *)((char *)dentry + 0x20); /* 需根据实际内核验证偏移 */
-    return qstr ? qstr->name : NULL;
+/* openat 阶段标记 */
+static int opening_type = 0;
+
+/* 识别目标文件类型 */
+static int get_gpu_node_type(const char *filename) {
+    if (!filename) return 0;
+    if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) return 1;
+    if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) return 2;
+    if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) return 3;
+    return 0;
 }
 
-static void before_sys_read(hook_fargs4_t *args, void *udata)
-{
-    if (!intercept_enabled) return;
-    if (target_uid <= 0) return;
-    if (current_uid() == 0) return;
+/* 钩子：openat 之前 */
+static void before_openat(hook_fargs4_t *args, void *udata) {
+    opening_type = 0;
+    if (!intercept_enabled || target_uid <= 0 || current_uid().val != target_uid) return;
+
+    const char __user *filename = (const char __user *)syscall_argn(args, 1);
+    char buf[256];
+    long len = compat_strncpy_from_user(buf, filename, sizeof(buf));
+    if (len <= 0) return;
+
+    int type = get_gpu_node_type(buf);
+    if (type > 0) {
+        opening_type = type;
+    }
+}
+
+/* 钩子：openat 之后 */
+static void after_openat(hook_fargs4_t *args, void *udata) {
+    if (opening_type == 0) return;
+    
+    long fd = args->ret;
+    if (fd >= 0) {
+        /* 记录这个成功的 fd 和它对应的类型 */
+        for (int i = 0; i < MAX_TARGET_FDS; i++) {
+            if (target_fds[i].fd == 0) { // 0 表示空位
+                target_fds[i].fd = (int)fd;
+                target_fds[i].type = opening_type;
+                break;
+            }
+        }
+    }
+    opening_type = 0;
+}
+
+/* 钩子：sys_read 之前 */
+static void before_sys_read(hook_fargs4_t *args, void *udata) {
+    if (!intercept_enabled || target_uid <= 0 || current_uid().val != target_uid) return;
 
     unsigned int fd = (unsigned int)syscall_argn(args, 0);
+    
+    int type = 0;
+    for (int i = 0; i < MAX_TARGET_FDS; i++) {
+        if (target_fds[i].fd == (int)fd) {
+            type = target_fds[i].type;
+            break;
+        }
+    }
+
+    if (type == 0) return; // 不是我们要拦截的 fd，放行
+
     char __user *user_buf = (char __user *)syscall_argn(args, 1);
     size_t count = (size_t)syscall_argn(args, 2);
 
-    void *file = fget_raw(fd);
-    if (!file) return;
-
-    /* 从 file 结构体中提取 f_path.dentry 的地址 */
-    /* file->f_path 在 struct file 中的偏移通常为 0x10 (仅供参考) */
-    struct kp_path *f_path = (struct kp_path *)((char *)file + 0x10); 
-    const char *filename = get_filename_from_dentry(f_path->dentry);
-
-    if (!filename) {
-        fput(file);
-        return;
-    }
-
     const char *fake_data = NULL;
-
-    if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) {
-        fake_data = "0 0\n";
-    } else if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) {
-        fake_data = "180000000\n";
-    } else if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) {
-        fake_data = "0\n";
-    }
+    if (type == 1) fake_data = "0 0\n";
+    else if (type == 2) fake_data = "180000000\n";
+    else if (type == 3) fake_data = "0\n";
 
     if (fake_data) {
         size_t fake_len = strlen(fake_data);
@@ -83,17 +106,29 @@ static void before_sys_read(hook_fargs4_t *args, void *udata)
 
         if (compat_copy_to_user(user_buf, fake_data, fake_len) == 0) {
             args->ret = fake_len;
-            args->skip_origin = 1;
+            args->skip_origin = 1; // 彻底拦截，不再执行底层真实读取
         }
     }
-
-    fput(file);
 }
 
-/* 以下是未修改的 init/exit/ctl0 部分，保持不变 */
+/* 钩子：sys_close 之前（清理记录，防止 fd 重用） */
+static void before_close(hook_fargs4_t *args, void *udata) {
+    if (target_uid <= 0 || current_uid().val != target_uid) return;
+
+    unsigned int fd = (unsigned int)syscall_argn(args, 0);
+    for (int i = 0; i < MAX_TARGET_FDS; i++) {
+        if (target_fds[i].fd == (int)fd) {
+            target_fds[i].fd = 0;
+            target_fds[i].type = 0;
+            break;
+        }
+    }
+}
+
 static long hide_init(const char *args, const char *event, void *__user reserved)
 {
-    pr_info("gpu_interceptor: init, kpver=0x%x, args=%s\n", kpver, args ? args : "null");
+    pr_info("gpu_interceptor: init\n");
+    memset(target_fds, 0, sizeof(target_fds));
 
     if (args) {
         const char *uid_str = strstr(args, "uid=");
@@ -104,43 +139,31 @@ static long hide_init(const char *args, const char *event, void *__user reserved
                 parsed_uid = parsed_uid * 10 + (*uid_str - '0');
                 uid_str++;
             }
-            if (parsed_uid > 0) {
-                target_uid = parsed_uid;
-                pr_info("gpu_interceptor: target_uid set to %d\n", target_uid);
-            }
+            if (parsed_uid > 0) target_uid = parsed_uid;
         }
     }
 
-    if (target_uid == -1) {
-        target_uid = 10319;
-        pr_info("gpu_interceptor: using default target_uid: %d\n", target_uid);
-    }
+    if (target_uid == -1) target_uid = 10319; // 默认 UID
 
-    hook_err_t err = hook_syscalln(__NR_read, 3, before_sys_read, 0, 0);
-    if (err) {
-        pr_err("gpu_interceptor: hook sys_read failed: %d\n", err);
-        return err;
-    }
-    pr_info("gpu_interceptor: hooked sys_read successfully\n");
+    hook_syscalln(__NR_openat, 4, before_openat, after_openat, 0);
+    hook_syscalln(__NR_read, 3, before_sys_read, 0, 0);
+    hook_syscalln(__NR_close, 1, before_close, 0, 0);
+
     return 0;
 }
 
 static long hide_exit(void *__user reserved)
 {
-    pr_info("gpu_interceptor: unloading\n");
+    unhook_syscalln(__NR_close, before_close, 0);
     unhook_syscalln(__NR_read, before_sys_read, 0);
+    unhook_syscalln(__NR_openat, before_openat, after_openat);
     return 0;
 }
 
 static long hide_ctl0(const char *args, char __user *out_msg, int outlen)
 {
-    if (args && !strcmp(args, "disable")) {
-        intercept_enabled = 0;
-        pr_info("gpu_interceptor: disabled\n");
-    } else if (args && !strcmp(args, "enable")) {
-        intercept_enabled = 1;
-        pr_info("gpu_interceptor: enabled\n");
-    }
+    if (args && !strcmp(args, "disable")) intercept_enabled = 0;
+    else if (args && !strcmp(args, "enable")) intercept_enabled = 1;
     return 0;
 }
 
