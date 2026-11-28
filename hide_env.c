@@ -12,9 +12,10 @@
 #include <kputils.h>
 #include <hook.h>
 #include <linux/uaccess.h>
-#include <linux/fs.h>
-#include <linux/fdtable.h>
+#include <linux/sched.h>
 #include <linux/dcache.h>
+#include <linux/path.h>
+#include <linux/fs.h>
 
 KPM_NAME("kpm-gpu-interceptor");
 KPM_VERSION("1.0.0");
@@ -25,34 +26,42 @@ KPM_DESCRIPTION("Intercept GPU probe reads and return fake data in memory");
 /* 目标探针 UID，默认 -1 表示不启用 */
 static int target_uid = -1;
 
+/* 手动声明 KPM 可能未导出的内核函数 */
+extern char *d_path(const struct path *path, char *buf, int buflen);
+extern struct file *fget_raw(unsigned int fd);
+extern void fput(struct file *file);
+
 /* sys_read hook */
 static void before_sys_read(hook_fargs4_t *args, void *udata)
 {
     if (target_uid <= 0) return;
     if (current_uid().val != target_uid) return;
 
-    /* sys_read(unsigned int fd, char __user *buf, size_t count) */
     unsigned int fd = (unsigned int)syscall_argn(args, 0);
     char __user *user_buf = (char __user *)syscall_argn(args, 1);
     size_t count = (size_t)syscall_argn(args, 2);
 
-    struct fd f = fdget(fd);
-    if (!f.file) return;
+    /* 使用 KPM 直接调用的方式获取 file 结构，避免引入 fdtable.h */
+    struct file *file = fget_raw(fd);
+    if (!file) return;
 
-    const char *filename = f.file->f_path.dentry->d_name.name;
-    if (!filename) {
-        fdput(f);
+    /* 获取文件路径 */
+    char path_buf[256];
+    char *file_path = d_path(&file->f_path, path_buf, sizeof(path_buf));
+    
+    if (IS_ERR(file_path)) {
+        fput(file);
         return;
     }
 
     const char *fake_data = NULL;
 
-    /* 根据探测的节点，准备假数据 */
-    if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) {
+    /* 根据路径匹配，准备假数据 */
+    if (strstr(file_path, "gpubusy") || strstr(file_path, "gpu_busy_percentage")) {
         fake_data = "0 0\n";
-    } else if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) {
+    } else if (strstr(file_path, "gpuclk") || strstr(file_path, "cur_freq")) {
         fake_data = "180000000\n";
-    } else if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) {
+    } else if (strstr(file_path, "gpu_load") || strstr(file_path, "memstore")) {
         fake_data = "0\n";
     }
 
@@ -69,7 +78,7 @@ static void before_sys_read(hook_fargs4_t *args, void *udata)
         }
     }
 
-    fdput(f);
+    fput(file);
 }
 
 static long hide_init(const char *args, const char *event, void *__user reserved)
