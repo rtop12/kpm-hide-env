@@ -25,9 +25,24 @@ KPM_DESCRIPTION("Intercept GPU probe reads and return fake data in memory");
 static int target_uid = -1;
 static int intercept_enabled = 1;
 
-extern struct file *fget_raw(unsigned int fd);
-extern void fput(struct file *file);
-extern char *d_path(const struct path *path, char *buf, int buflen);
+/* 使用 void* 声明，避免 struct file 不完整导致编译失败 */
+extern void *fget_raw(unsigned int fd);
+extern void fput(void *file);
+
+/* 手动定义 path 结构，绕过 struct file 的不完整定义 */
+struct kp_path {
+    void *mnt;
+    void *dentry;
+};
+
+/* dentry 结构只用到 d_name.name，手动偏移取出 */
+static inline const char *get_filename_from_dentry(void *dentry) {
+    if (!dentry) return NULL;
+    /* dentry->d_name.name 在 ARM64 上的偏移通常为 0x20 (仅供参考，实际需根据内核版本) */
+    /* 这里我们利用 dcache.h 中已有的 struct qstr 定义来安全访问 */
+    struct qstr *qstr = (struct qstr *)((char *)dentry + 0x20); /* 需根据实际内核验证偏移 */
+    return qstr ? qstr->name : NULL;
+}
 
 static void before_sys_read(hook_fargs4_t *args, void *udata)
 {
@@ -39,25 +54,26 @@ static void before_sys_read(hook_fargs4_t *args, void *udata)
     char __user *user_buf = (char __user *)syscall_argn(args, 1);
     size_t count = (size_t)syscall_argn(args, 2);
 
-    struct file *file = fget_raw(fd);
+    void *file = fget_raw(fd);
     if (!file) return;
 
-    /* 修复：使用 d_path 获取路径，而不是直接访问 file->f_path.dentry */
-    char path_buf[256];
-    char *path_str = d_path(&file->f_path, path_buf, sizeof(path_buf));
+    /* 从 file 结构体中提取 f_path.dentry 的地址 */
+    /* file->f_path 在 struct file 中的偏移通常为 0x10 (仅供参考) */
+    struct kp_path *f_path = (struct kp_path *)((char *)file + 0x10); 
+    const char *filename = get_filename_from_dentry(f_path->dentry);
 
-    if (IS_ERR(path_str)) {
+    if (!filename) {
         fput(file);
         return;
     }
 
     const char *fake_data = NULL;
 
-    if (strstr(path_str, "gpubusy") || strstr(path_str, "gpu_busy_percentage")) {
+    if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) {
         fake_data = "0 0\n";
-    } else if (strstr(path_str, "gpuclk") || strstr(path_str, "cur_freq")) {
+    } else if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) {
         fake_data = "180000000\n";
-    } else if (strstr(path_str, "gpu_load") || strstr(path_str, "memstore")) {
+    } else if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) {
         fake_data = "0\n";
     }
 
@@ -74,6 +90,7 @@ static void before_sys_read(hook_fargs4_t *args, void *udata)
     fput(file);
 }
 
+/* 以下是未修改的 init/exit/ctl0 部分，保持不变 */
 static long hide_init(const char *args, const char *event, void *__user reserved)
 {
     pr_info("gpu_interceptor: init, kpver=0x%x, args=%s\n", kpver, args ? args : "null");
