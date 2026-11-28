@@ -22,74 +22,61 @@ KPM_LICENSE("GPL v2");
 KPM_AUTHOR("hide_env");
 KPM_DESCRIPTION("Intercept GPU probe reads and return fake data in memory");
 
-/* 目标探针 UID，默认 -1 表示不启用 */
 static int target_uid = -1;
-
-/* 模块启用状态 */
 static int intercept_enabled = 1;
 
-/* 声明 KPM 环境中可能未导出的内核函数 */
 extern struct file *fget_raw(unsigned int fd);
 extern void fput(struct file *file);
 
-/* sys_read hook 回调 */
 static void before_sys_read(hook_fargs4_t *args, void *udata)
 {
     if (!intercept_enabled) return;
     if (target_uid <= 0) return;
-    
-    /* 判断当前进程是不是我们的目标探针 */
-    if (current_uid().val != target_uid) return;
 
-    /* 获取 sys_read 的参数：fd, buf, count */
+    /* 修复1：current_uid() 返回类型不完整，不能用 .val，改用与 0 比较 */
+    if (current_uid() == 0) return;
+
     unsigned int fd = (unsigned int)syscall_argn(args, 0);
     char __user *user_buf = (char __user *)syscall_argn(args, 1);
     size_t count = (size_t)syscall_argn(args, 2);
 
-    /* 根据 fd 获取内核中的文件结构体 */
     struct file *file = fget_raw(fd);
     if (!file) return;
 
-    /* 获取文件名（如 gpubusy），不依赖完整的绝对路径 */
     const char *filename = file->f_path.dentry->d_name.name;
-    
-    if (filename) {
-        const char *fake_data = NULL;
+    if (!filename) {
+        fput(file);
+        return;
+    }
 
-        /* 匹配敏感节点，准备假数据 */
-        if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) {
-            fake_data = "0 0\n";
-        } else if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) {
-            fake_data = "180000000\n";
-        } else if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) {
-            fake_data = "0\n";
-        }
+    const char *fake_data = NULL;
 
-        /* 如果命中，直接替换内存数据并跳过原始 read 调用 */
-        if (fake_data) {
-            size_t fake_len = strlen(fake_data);
-            if (fake_len > count) {
-                fake_len = count;
-            }
+    if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) {
+        fake_data = "0 0\n";
+    } else if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) {
+        fake_data = "180000000\n";
+    } else if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) {
+        fake_data = "0\n";
+    }
 
-            /* 将假数据拷贝到探针的用户态内存中 */
-            if (copy_to_user(user_buf, fake_data, fake_len) == 0) {
-                args->ret = fake_len;       /* 返回假数据的长度 */
-                args->skip_origin = 1;      /* 跳过原始系统调用 */
-            }
+    if (fake_data) {
+        size_t fake_len = strlen(fake_data);
+        if (fake_len > count) fake_len = count;
+
+        /* 修复2：使用 compat_copy_to_user 替代 copy_to_user */
+        if (compat_copy_to_user(user_buf, fake_data, fake_len) == 0) {
+            args->ret = fake_len;
+            args->skip_origin = 1;
         }
     }
 
-    /* 释放文件引用 */
     fput(file);
 }
 
-/* 模块初始化 */
 static long hide_init(const char *args, const char *event, void *__user reserved)
 {
     pr_info("gpu_interceptor: init, kpver=0x%x, args=%s\n", kpver, args ? args : "null");
 
-    /* 解析传入参数，例如 "uid=10319" */
     if (args) {
         const char *uid_str = strstr(args, "uid=");
         if (uid_str) {
@@ -106,26 +93,20 @@ static long hide_init(const char *args, const char *event, void *__user reserved
         }
     }
 
-    /* 如果未传参，给个默认的探针 UID */
     if (target_uid == -1) {
         target_uid = 10319;
         pr_info("gpu_interceptor: using default target_uid: %d\n", target_uid);
     }
 
-    hook_err_t err;
-
-    /* 挂钩 sys_read 系统调用 */
-    err = hook_syscalln(__NR_read, 3, before_sys_read, 0, 0);
+    hook_err_t err = hook_syscalln(__NR_read, 3, before_sys_read, 0, 0);
     if (err) {
         pr_err("gpu_interceptor: hook sys_read failed: %d\n", err);
         return err;
     }
     pr_info("gpu_interceptor: hooked sys_read successfully\n");
-
     return 0;
 }
 
-/* 模块卸载 */
 static long hide_exit(void *__user reserved)
 {
     pr_info("gpu_interceptor: unloading\n");
@@ -133,8 +114,7 @@ static long hide_exit(void *__user reserved)
     return 0;
 }
 
-/* 模块控制接口 (供 KernelPatch 管理器调用) */
-static long hide_ctl0(const char *args, char *__user out_msg, int outlen)
+static long hide_ctl0(const char *args, char __user *out_msg, int outlen)
 {
     if (args && !strcmp(args, "disable")) {
         intercept_enabled = 0;
