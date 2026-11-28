@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * hide_env.c - APatch KPM for hiding root environment (minimal version)
- * Hooks faccessat and openat to hide root-related files.
+ * hide_env.c - APatch KPM for intercepting GPU probe reads
+ * Hooks sys_read to inject fake data in memory for specific UID.
  */
 
 #include <compiler.h>
@@ -11,149 +11,122 @@
 #include <syscall.h>
 #include <kputils.h>
 #include <hook.h>
+#include <linux/uaccess.h>
+#include <linux/fs.h>
+#include <linux/fdtable.h>
+#include <linux/dcache.h>
 
-KPM_NAME("kpm-hide-env");
-KPM_VERSION("1.0.7");
+KPM_NAME("kpm-gpu-interceptor");
+KPM_VERSION("1.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("hide_env");
-KPM_DESCRIPTION("Hide root environment via syscall hooks");
+KPM_DESCRIPTION("Intercept GPU probe reads and return fake data in memory");
 
-#define ENOENT 2
+/* 目标探针 UID，默认 -1 表示不启用 */
+static int target_uid = -1;
 
-/* Module enabled flag */
-static int hide_enabled = 1;
-
-/* Check if path should be hidden - inline to avoid relocation issues */
-static int path_is_hidden(const char *path)
+/* sys_read hook */
+static void before_sys_read(hook_fargs4_t *args, void *udata)
 {
-    if (!path || !path[0]) return 0;
+    if (target_uid <= 0) return;
+    if (current_uid().val != target_uid) return;
 
-    /* su binaries */
-    if (!strcmp(path, "/system/bin/su")) return 1;
-    if (!strcmp(path, "/system/xbin/su")) return 1;
-    if (!strcmp(path, "/sbin/su")) return 1;
-    if (!strcmp(path, "/vendor/bin/su")) return 1;
+    /* sys_read(unsigned int fd, char __user *buf, size_t count) */
+    unsigned int fd = (unsigned int)syscall_argn(args, 0);
+    char __user *user_buf = (char __user *)syscall_argn(args, 1);
+    size_t count = (size_t)syscall_argn(args, 2);
 
-    /* Magisk */
-    if (!strcmp(path, "/system/bin/magisk")) return 1;
-    if (!strcmp(path, "/data/adb/magisk")) return 1;
-    if (!strcmp(path, "/data/adb/magisk.db")) return 1;
+    struct fd f = fdget(fd);
+    if (!f.file) return;
 
-    /* APatch */
-    if (!strcmp(path, "/data/adb/ap")) return 1;
-    if (!strcmp(path, "/data/adb/apd")) return 1;
-
-    /* Prefix checks */
-    if (!strncmp(path, "/data/adb/magisk/", 17)) return 1;
-    if (!strncmp(path, "/data/adb/modules/", 18)) return 1;
-    if (!strncmp(path, "/data/adb/ap/", 13)) return 1;
-    if (!strncmp(path, "/sbin/.magisk/", 14)) return 1;
-
-    return 0;
-}
-
-/* faccessat hook */
-static void before_faccessat(hook_fargs4_t *args, void *udata)
-{
-    if (!hide_enabled) return;
-    if (current_uid() == 0) return;
-
-    const char __user *filename = (const char __user *)syscall_argn(args, 1);
-    char buf[256];
-
-    long len = compat_strncpy_from_user(buf, filename, sizeof(buf));
-    if (len <= 0) return;
-
-    if (path_is_hidden(buf)) {
-        args->ret = -ENOENT;
-        args->skip_origin = 1;
+    const char *filename = f.file->f_path.dentry->d_name.name;
+    if (!filename) {
+        fdput(f);
+        return;
     }
-}
 
-/* openat hook */
-static void before_openat(hook_fargs4_t *args, void *udata)
-{
-    if (!hide_enabled) return;
-    if (current_uid() == 0) return;
+    const char *fake_data = NULL;
 
-    const char __user *filename = (const char __user *)syscall_argn(args, 1);
-    char buf[256];
-
-    long len = compat_strncpy_from_user(buf, filename, sizeof(buf));
-    if (len <= 0) return;
-
-    if (path_is_hidden(buf)) {
-        args->ret = -ENOENT;
-        args->skip_origin = 1;
+    /* 根据探测的节点，准备假数据 */
+    if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) {
+        fake_data = "0 0\n";
+    } else if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) {
+        fake_data = "180000000\n";
+    } else if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) {
+        fake_data = "0\n";
     }
-}
 
-/* newfstatat hook */
-static void before_newfstatat(hook_fargs4_t *args, void *udata)
-{
-    if (!hide_enabled) return;
-    if (current_uid() == 0) return;
+    /* 如果命中，直接注入内存并跳过原始系统调用 */
+    if (fake_data) {
+        size_t fake_len = strlen(fake_data);
+        if (fake_len > count) {
+            fake_len = count;
+        }
 
-    const char __user *filename = (const char __user *)syscall_argn(args, 1);
-    char buf[256];
-
-    long len = compat_strncpy_from_user(buf, filename, sizeof(buf));
-    if (len <= 0) return;
-
-    if (path_is_hidden(buf)) {
-        args->ret = -ENOENT;
-        args->skip_origin = 1;
+        if (copy_to_user(user_buf, fake_data, fake_len) == 0) {
+            args->ret = fake_len;
+            args->skip_origin = 1; /* 拦截成功，不再执行真实的 read */
+        }
     }
+
+    fdput(f);
 }
 
 static long hide_init(const char *args, const char *event, void *__user reserved)
 {
-    pr_info("hide_env: init, kpver=0x%x\n", kpver);
+    pr_info("gpu_interceptor: init, kpver=0x%x, args=%s\n", kpver, args ? args : "null");
+
+    /* 解析传入的参数，例如: uid=10319 */
+    if (args) {
+        const char *uid_str = strstr(args, "uid=");
+        if (uid_str) {
+            uid_str += 4;
+            int parsed_uid = 0;
+            while (*uid_str >= '0' && *uid_str <= '9') {
+                parsed_uid = parsed_uid * 10 + (*uid_str - '0');
+                uid_str++;
+            }
+            if (parsed_uid > 0) {
+                target_uid = parsed_uid;
+                pr_info("gpu_interceptor: target_uid set to %d\n", target_uid);
+            }
+        }
+    }
+
+    if (target_uid == -1) {
+        target_uid = 10319; /* 如果没传参，给个默认探针 UID */
+        pr_info("gpu_interceptor: using default target_uid: %d\n", target_uid);
+    }
 
     hook_err_t err;
 
-    err = hook_syscalln(__NR_faccessat, 4, before_faccessat, 0, 0);
+    /* hook sys_read，参数个数为 3 */
+    err = hook_syscalln(__NR_read, 3, before_sys_read, 0, 0);
     if (err) {
-        pr_err("hide_env: hook faccessat failed: %d\n", err);
+        pr_err("gpu_interceptor: hook read failed: %d\n", err);
         return err;
     }
-    pr_info("hide_env: hooked faccessat\n");
+    pr_info("gpu_interceptor: hooked sys_read\n");
 
-    err = hook_syscalln(__NR_openat, 4, before_openat, 0, 0);
-    if (err) {
-        pr_err("hide_env: hook openat failed: %d\n", err);
-        return err;
-    }
-    pr_info("hide_env: hooked openat\n");
-
-    err = hook_syscalln(__NR3264_fstatat, 4, before_newfstatat, 0, 0);
-    if (err) {
-        pr_err("hide_env: hook fstatat failed: %d\n", err);
-    } else {
-        pr_info("hide_env: hooked fstatat\n");
-    }
-
-    pr_info("hide_env: loaded successfully\n");
+    pr_info("gpu_interceptor: loaded successfully\n");
     return 0;
 }
 
 static long hide_exit(void *__user reserved)
 {
-    pr_info("hide_env: unloading\n");
-    unhook_syscalln(__NR3264_fstatat, before_newfstatat, 0);
-    unhook_syscalln(__NR_openat, before_openat, 0);
-    unhook_syscalln(__NR_faccessat, before_faccessat, 0);
+    pr_info("gpu_interceptor: unloading\n");
+    unhook_syscalln(__NR_read, before_sys_read, 0);
     return 0;
 }
 
 static long hide_ctl0(const char *args, char *__user out_msg, int outlen)
 {
     if (args && !strcmp(args, "disable")) {
-        hide_enabled = 0;
-        pr_info("hide_env: disabled\n");
+        target_uid = -1;
+        pr_info("gpu_interceptor: disabled\n");
     } else if (args && !strcmp(args, "enable")) {
-        hide_enabled = 1;
-        pr_info("hide_env: enabled\n");
+        if (target_uid == -1) target_uid = 10319;
+        pr_info("gpu_interceptor: enabled\n");
     }
     return 0;
 }
