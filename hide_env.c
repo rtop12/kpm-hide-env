@@ -22,15 +22,12 @@ KPM_DESCRIPTION("Intercept GPU probe reads and return fake data in memory");
 static int target_uid = -1;
 static int intercept_enabled = 1;
 
-/* 存储探针打开的文件描述符和类型 */
 #define MAX_TARGET_FDS 32
 struct fd_record {
     int fd;
     int type; // 1: busy, 2: clk, 3: load
 };
 static struct fd_record target_fds[MAX_TARGET_FDS];
-
-/* openat 阶段标记 */
 static int opening_type = 0;
 
 /* 识别目标文件类型 */
@@ -45,7 +42,8 @@ static int get_gpu_node_type(const char *filename) {
 /* 钩子：openat 之前 */
 static void before_openat(hook_fargs4_t *args, void *udata) {
     opening_type = 0;
-    if (!intercept_enabled || target_uid <= 0 || current_uid().val != target_uid) return;
+    /* 修复：使用 (int)current_uid() 直接比较，去掉 .val */
+    if (!intercept_enabled || target_uid <= 0 || (int)current_uid() != target_uid) return;
 
     const char __user *filename = (const char __user *)syscall_argn(args, 1);
     char buf[256];
@@ -64,9 +62,8 @@ static void after_openat(hook_fargs4_t *args, void *udata) {
     
     long fd = args->ret;
     if (fd >= 0) {
-        /* 记录这个成功的 fd 和它对应的类型 */
         for (int i = 0; i < MAX_TARGET_FDS; i++) {
-            if (target_fds[i].fd == 0) { // 0 表示空位
+            if (target_fds[i].fd == 0) {
                 target_fds[i].fd = (int)fd;
                 target_fds[i].type = opening_type;
                 break;
@@ -78,7 +75,8 @@ static void after_openat(hook_fargs4_t *args, void *udata) {
 
 /* 钩子：sys_read 之前 */
 static void before_sys_read(hook_fargs4_t *args, void *udata) {
-    if (!intercept_enabled || target_uid <= 0 || current_uid().val != target_uid) return;
+    /* 修复：使用 (int)current_uid() 直接比较 */
+    if (!intercept_enabled || target_uid <= 0 || (int)current_uid() != target_uid) return;
 
     unsigned int fd = (unsigned int)syscall_argn(args, 0);
     
@@ -90,7 +88,7 @@ static void before_sys_read(hook_fargs4_t *args, void *udata) {
         }
     }
 
-    if (type == 0) return; // 不是我们要拦截的 fd，放行
+    if (type == 0) return; 
 
     char __user *user_buf = (char __user *)syscall_argn(args, 1);
     size_t count = (size_t)syscall_argn(args, 2);
@@ -106,14 +104,15 @@ static void before_sys_read(hook_fargs4_t *args, void *udata) {
 
         if (compat_copy_to_user(user_buf, fake_data, fake_len) == 0) {
             args->ret = fake_len;
-            args->skip_origin = 1; // 彻底拦截，不再执行底层真实读取
+            args->skip_origin = 1; 
         }
     }
 }
 
-/* 钩子：sys_close 之前（清理记录，防止 fd 重用） */
+/* 钩子：sys_close 之前 */
 static void before_close(hook_fargs4_t *args, void *udata) {
-    if (target_uid <= 0 || current_uid().val != target_uid) return;
+    /* 修复：使用 (int)current_uid() 直接比较 */
+    if (target_uid <= 0 || (int)current_uid() != target_uid) return;
 
     unsigned int fd = (unsigned int)syscall_argn(args, 0);
     for (int i = 0; i < MAX_TARGET_FDS; i++) {
@@ -127,7 +126,6 @@ static void before_close(hook_fargs4_t *args, void *udata) {
 
 static long hide_init(const char *args, const char *event, void *__user reserved)
 {
-    pr_info("gpu_interceptor: init\n");
     memset(target_fds, 0, sizeof(target_fds));
 
     if (args) {
@@ -143,7 +141,7 @@ static long hide_init(const char *args, const char *event, void *__user reserved
         }
     }
 
-    if (target_uid == -1) target_uid = 10319; // 默认 UID
+    if (target_uid == -1) target_uid = 10319;
 
     hook_syscalln(__NR_openat, 4, before_openat, after_openat, 0);
     hook_syscalln(__NR_read, 3, before_sys_read, 0, 0);
