@@ -27,13 +27,12 @@ static int intercept_enabled = 1;
 
 extern struct file *fget_raw(unsigned int fd);
 extern void fput(struct file *file);
+extern char *d_path(const struct path *path, char *buf, int buflen);
 
 static void before_sys_read(hook_fargs4_t *args, void *udata)
 {
     if (!intercept_enabled) return;
     if (target_uid <= 0) return;
-
-    /* 修复1：current_uid() 返回类型不完整，不能用 .val，改用与 0 比较 */
     if (current_uid() == 0) return;
 
     unsigned int fd = (unsigned int)syscall_argn(args, 0);
@@ -43,19 +42,22 @@ static void before_sys_read(hook_fargs4_t *args, void *udata)
     struct file *file = fget_raw(fd);
     if (!file) return;
 
-    const char *filename = file->f_path.dentry->d_name.name;
-    if (!filename) {
+    /* 修复：使用 d_path 获取路径，而不是直接访问 file->f_path.dentry */
+    char path_buf[256];
+    char *path_str = d_path(&file->f_path, path_buf, sizeof(path_buf));
+
+    if (IS_ERR(path_str)) {
         fput(file);
         return;
     }
 
     const char *fake_data = NULL;
 
-    if (strstr(filename, "gpubusy") || strstr(filename, "gpu_busy_percentage")) {
+    if (strstr(path_str, "gpubusy") || strstr(path_str, "gpu_busy_percentage")) {
         fake_data = "0 0\n";
-    } else if (strstr(filename, "gpuclk") || strstr(filename, "cur_freq")) {
+    } else if (strstr(path_str, "gpuclk") || strstr(path_str, "cur_freq")) {
         fake_data = "180000000\n";
-    } else if (strstr(filename, "gpu_load") || strstr(filename, "memstore")) {
+    } else if (strstr(path_str, "gpu_load") || strstr(path_str, "memstore")) {
         fake_data = "0\n";
     }
 
@@ -63,7 +65,6 @@ static void before_sys_read(hook_fargs4_t *args, void *udata)
         size_t fake_len = strlen(fake_data);
         if (fake_len > count) fake_len = count;
 
-        /* 修复2：使用 compat_copy_to_user 替代 copy_to_user */
         if (compat_copy_to_user(user_buf, fake_data, fake_len) == 0) {
             args->ret = fake_len;
             args->skip_origin = 1;
