@@ -1,36 +1,39 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <compiler.h>
+#include <ktypes.h>
 #include <linux/string.h>
-#include <linux/types.h>
-#include <linux/kernel.h>
-#include <linux/sched.h>
 #include <syscall.h>
 #include <kputils.h>
 #include <hook.h>
 
 #include "kpm.h"
 
-/*
- * 两类隐藏共用同一批系统调用：
- *   1. 探针节点   —— 只对游戏 uid 生效
- *   2. /proc/<pid> —— 对所有调用者生效，挡掉对客户端的直查
- * 四个调用的 pathname 都在 index 1。
- */
+/* arm64 的 asm-generic 里叫 __NR3264_fstatat，这里补一个别名 */
+#ifndef __NR_newfstatat
+#define __NR_newfstatat 79
+#endif
+
+static int client_path(const char *path)
+{
+    char pat[24];
+    int n = 0;
+
+    pat[n++] = '/'; pat[n++] = 'p'; pat[n++] = 'r';
+    pat[n++] = 'o'; pat[n++] = 'c'; pat[n++] = '/';
+    n += kp_itoa(kp_tgid_of(g_client), pat + n);
+    pat[n] = 0;
+
+    return strstr(path, pat) != NULL;
+}
+
 static int path_hit(const char *path)
 {
-    char pat[32];
-    int n;
-
     if (cfg_is_target() && (g_cfg.flags & HF_PROBE)) {
         if (rules_hit(path))
             return 1;
     }
-
-    if (g_client) {
-        n = snprintf(pat, sizeof(pat), "/proc/%d", g_client->tgid);
-        if (n > 0 && strstr(path, pat))
-            return 1;
-    }
+    if (g_client && client_path(path))
+        return 1;
     return 0;
 }
 

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <compiler.h>
-#include <linux/types.h>
+#include <ktypes.h>
 #include <linux/sched.h>
 #include <syscall.h>
 #include <kputils.h>
@@ -8,30 +8,29 @@
 
 #include "kpm.h"
 
-#define PTRACE_ATTACH  16
-#define PTRACE_SEIZE   0x4206
+#define PTRACE_ATTACH    16
+#define PTRACE_SEIZE     0x4206
 #define PTRACE_INTERRUPT 0x4207
 
-static int is_client(int pid)
+static int is_client(long pid)
 {
-    return g_client && pid == (int)g_client->tgid;
+    return g_client && pid == (long)kp_tgid_of(g_client);
 }
 
-/* kill / tgkill / process_vm_readv / sched_getaffinity：pid 都在 index 0 */
 static void before_pid0(hook_fargs4_t *args, void *udata)
 {
     (void)udata;
-    if (is_client((int)syscall_argn(args, 0))) {
+    if (is_client((long)syscall_argn(args, 0))) {
         args->ret = (unsigned long)-ESRCH;
         args->skip_origin = 1;
     }
 }
 
-/* getpriority / setpriority：who 在 index 1，0 表示当前进程 */
+/* getpriority / setpriority：who 在 index 1 */
 static void before_prio(hook_fargs4_t *args, void *udata)
 {
     (void)udata;
-    if (is_client((int)syscall_argn(args, 1))) {
+    if (is_client((long)syscall_argn(args, 1))) {
         args->ret = (unsigned long)-ESRCH;
         args->skip_origin = 1;
     }
@@ -46,7 +45,7 @@ static void before_ptrace(hook_fargs4_t *args, void *udata)
     if (req != PTRACE_ATTACH && req != PTRACE_SEIZE && req != PTRACE_INTERRUPT)
         return;
 
-    if (is_client((int)syscall_argn(args, 1))) {
+    if (is_client((long)syscall_argn(args, 1))) {
         args->ret = (unsigned long)-ESRCH;
         args->skip_origin = 1;
     }

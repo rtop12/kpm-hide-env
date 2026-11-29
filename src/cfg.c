@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <compiler.h>
+#include <ktypes.h>
 #include <linux/string.h>
-#include <linux/types.h>
 #include <kputils.h>
 
 #include "kpm.h"
@@ -39,11 +40,6 @@ static unsigned int parse_num(const char **pp, const char *limit, int *ok)
     return v;
 }
 
-/*
- * args 语法，分号分段：
- *   uid=10123,10124   探针隐藏的目标 uid（通常是游戏）
- *   flags=0x3         功能位，缺省 0x3
- */
 int cfg_parse(const char *args)
 {
     const char *p;

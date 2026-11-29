@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <linux/string.h>
-#include <linux/types.h>
+#include <compiler.h>
+#include <ktypes.h>
 
 #include "kpm.h"
 
