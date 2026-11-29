@@ -34,9 +34,12 @@ jobs:
       run: |
         ls -la hide_env.kpm
         file hide_env.kpm
-        $(pwd)/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-readelf -h hide_env.kpm
+        TC=$(pwd)/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-
+        ${TC}readelf -h hide_env.kpm
+        echo "=== Sections ==="
+        ${TC}readelf -S hide_env.kpm | grep -E 'kpm|text|rodata' || true
         echo "=== Relocations ==="
-        $(pwd)/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-readelf -r hide_env.kpm || true
+        ${TC}readelf -r hide_env.kpm || true
 
     - name: Upload KPM artifact
       uses: actions/upload-artifact@v4
