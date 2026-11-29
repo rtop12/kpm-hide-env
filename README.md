@@ -28,7 +28,7 @@ kpatch load hide_env.kpm 'uid=10123'
 
 | 面 | 做法 |
 |---|---|
-| `/proc` 枚举 | hook `getdents64`，从 `/proc` 根目录返回项里删掉客户端那条 |
+| `/proc` 枚举 | hook 内核 `filldir64`，命中客户端 pid 名就跳过，该项不写入用户缓冲区 |
 | `/proc/<pid>` 直查 | hook `openat`/`faccessat`/`statx`/`newfstatat`，路径命中即 `ENOENT` |
 | 探活 | hook `kill`/`tgkill`/`sched_*affinity`/`getpriority`/`setpriority`，返回 `ESRCH` |
 | 调试 | hook `ptrace`（attach/seize/interrupt），返回 `ESRCH` |
@@ -36,9 +36,13 @@ kpatch load hide_env.kpm 'uid=10123'
 | 线程名 | 改成 `RenderThread` |
 | GPU 探针 | 只对 `uid=` 的进程：gpubusy / gpuclk / gpu_load 等返回 `ENOENT` |
 
-**为什么用 `getdents64` 而不是摘 `task->tasks`**：6.1 的 `/proc` 枚举走
-`proc_pid_readdir → next_tgid → find_ge_pid → pid_hash`，不遍历 task 链表。
-摘链表对 `ps`、`ls /proc` 完全无效。删目录项才能让外部看到的结果与"进程不存在"一致。
+**为什么 hook `filldir64` 而不是摘 `task->tasks`**：6.1 的 `/proc` 枚举走
+`proc_pid_readdir → next_tgid → find_ge_pid → pid_hash`，不遍历 task 链表，
+摘链表对 `ps`、`ls /proc` 完全无效。
+
+也不用 `getdents64`：KernelPatch 把 `copy_from_user` 注释掉了，改用户缓冲区
+没有可用接口。`filldir64(ctx, name, namlen, ...)` 直接拿到目录项名字，
+返回 0 且跳过原函数即可，不碰用户内存。
 
 ## 验证
 
